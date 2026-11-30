@@ -1,0 +1,270 @@
+HANDOFF: XBOX SERIES COMPATIBILITY LAYER (GTA VI)
+=================================================
+
+This file is for the next agent working in this repository. It covers the goal, the rules the owner set, how the code is laid out, every reverse-engineering finding so far with the game addresses it came from, the current stopping point, and what to do next. README.md is the user-facing documentation; this file adds the working notes behind it.
+
+1. GOAL AND RULES
+-----------------
+
+Goal: run the owner's Xbox Series X|S build of GTA VI on Windows, eventually at a stable 60+ rendered FPS (generated frames don't count). The approach is an independent compatibility layer written in Rust.
+
+Rules from the owner, still in force:
+
+- The project lives at C:\Users\saif\Documents\custom encoder\own-compatibility-layer. GitHub: saifzetoney-ui/custom-layering. Only the initial commit was pushed. Everything described here is uncommitted: about 20 new files under src/ and fixtures/, plus edits to existing ones. Commit or push only when the owner asks.
+- Keep the implementation independent of VIctory. Other projects may be used as references only. Record the origin and license of any code you take from elsewhere.
+- The game executable is C:\Users\saif\Documents\mygame\mygame\game\game_scarlett_master.exe.
+  - Leave it where it is. Never modify it, never copy it into the repo, and never commit game files.
+  - Read-only inspection is fine.
+  - The owner explicitly approved running it through this layer (game-run).
+  - If the owner asks to *play* the game, use their existing launcher, not this project.
+- The install folder must stay untouched. src/guard.rs enforces this at runtime. Don't weaken it.
+- Owner's working style:
+  - concise answers.
+  - complete working code, no stubs or TODO placeholders.
+  - evidence over guesses.
+  - state an assumption instead of asking when it's cheap.
+  - mark unverified layout details with // FILL: and say how to confirm them.
+  - never claim something builds or runs unless you checked.
+
+2. ENVIRONMENT AND COMMANDS
+---------------------------
+
+- Toolchain: Rust 1.100.1 stable, x86_64-pc-windows-msvc, and the windows crate 0.62.2.
+  - Builds are --locked --offline. You can enable more windows crate features in Cargo.toml (that doesn't change Cargo.lock). You can't add new crates offline.
+- MSVC Build Tools 14.44.35207 are installed. dumpbin.exe is at C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC\14.44.35207\bin\HostX64\x64\dumpbin.exe.
+- Python 3.10 is available. Run scripts with python -I.
+- The shell is Git Bash. Prefix commands that pass /FLAGS to MSVC tools with MSYS_NO_PATHCONV=1, or the flags get rewritten as paths.
+- There is no GDK. The Xbox GDK reference on learn.microsoft.com is NDA-gated, so every Xbox signature here was derived from GTA VI's own call sites.
+
+    cargo test --locked --offline                                   # 28 tests, all passing
+    cargo clippy --locked --offline --all-targets -- -D warnings    # clean
+    cargo build --release --locked --offline
+    target/release/xbox-compat.exe loader-smoke                     # probes: entry point, TLS, relocations
+    target/release/xbox-compat.exe inspect <exe> --symbols
+    target/release/xbox-compat.exe import-xrefs <exe> <library.dll> # call sites per import (follows jmp thunks)
+    target/release/xbox-compat.exe game-dry-run <exe>               # map/bind/seal, runs no game code
+    timeout 150 target/release/xbox-compat.exe game-run <exe> > log 2>&1   # runs the game
+
+Disassembling a call site (preferred-base addresses):
+
+    MSYS_NO_PATHCONV=1 "$DUMPBIN" /nologo /disasm:nobytes /range:0x142478400,0x142478500 "<exe>"
+
+Runtime switches:
+
+- XBOX_COMPAT_TRACE_FILES=1: prints every path the game opens, queries or searches, with the result.
+- XBOX_COMPAT_TRACE_XMEM=1: prints reservations, physical allocations and mappings. Failures are always printed.
+- XBOX_COMPAT_STOP_ON_ASSERT=1: stops on game asserts instead of stepping over them.
+
+game-run exit codes:
+
+  - code: 0xC0DE0001; meaning: a named trap fired: an unimplemented import or COM slot
+  - code: 0xC0DE01xx; meaning: launcher failure
+  - code: 0xC0DE0200/0201; meaning: layer error or panic
+
+Anything else is the game's own exit code or an exception code.
+
+3. WORKFLOW THAT HAS WORKED
+---------------------------
+
+1. Run game-run and read where it stopped: a named trap, an exception with a stack walk, an assert, or a refused GUID.
+2. Disassemble the call site with dumpbin.
+3. Work out the argument shapes from register setup (rcx, rdx, r8, r9, then [rsp+20h], …) and from how the result is used.
+4. Implement the smallest faithful host behavior, citing the site address in the doc comment.
+5. Rebuild, run the tests and clippy, run again.
+
+Every unknown import and every unmapped COM vtable slot is a named trap. A run always says exactly which function or slot to reverse next. Keep it that way: never fill a slot with a guess that silently returns success.
+
+4. ARCHITECTURE
+---------------
+
+The crate has two targets:
+- library xbox_compat_layer, built as both rlib and cdylib (xbox_compat_layer.dll).
+- binary xbox-compat (src/main.rs), the command-line tools.
+
+  - File: src/pe.rs; Role: PE reader: sections (with characteristics), imports, relocations, TLS and exception directories, stack reserve, file_offset
+  - File: src/loader.rs; Role: Maps into VirtualAlloc memory, applies DIR64 relocations, binds imports in order: host table → System32 export (LOAD_LIBRARY_SEARCH_SYSTEM32 only) → named trap. Then seals (section protections, RtlAddFunctionTable). Also prepare_game, dry_run, run, the probes and the smoke test
+  - File: src/tls.rs; Role: TLS layout parsing; Carrier (a patched temp copy of the carrier DLL, for non-launcher use); SlotZero adoption in the launcher; static_tls_modules diagnostic
+  - File: fixtures/launcher.rs; Role: The game-run host exe: no_std, a 64 KiB TLS template, a TLS callback that forwards thread attach/detach, loads the layer DLL and calls xbox_compat_launch
+  - File: fixtures/tls_carrier.rs; Role: DLL carrying a 64 KiB TLS template (used by tests and the dry run)
+  - File: src/lib.rs; Role: Module list plus the xbox_compat_launch export
+  - File: src/traps.rs; Role: 32-byte trap stub per unresolved import or slot: prints the name and caller, then TerminateProcess
+  - File: src/crash.rs; Role: Vectored handler: fatal exceptions with an unwind-based stack walk; steps over int 3 asserts inside the image; callers(), describe(), image_info()
+  - File: src/com.rs; Role: Object<T> (vtable, refcount, creation IID, interface name, value); vtable builder that fills unknown slots with named traps; IID-checked QueryInterface that logs refusals
+  - File: src/xmem.rs; Role: All 12 xmem.dll imports plus a VirtualFree override; physical-page emulation (details in §6)
+  - File: src/process.rs; Role: Game identity hooks (GetModuleHandle*, GetModuleFileName*); LoadLibrary* redirect of xgameruntime.dll to the layer; the real!() macro for calling true System32 exports
+  - File: src/paths.rs; Role: G:\ → install folder
+  - File: src/guard.rs; Role: Read-only install folder (Win32 + CRT write paths) and file tracing
+  - File: src/xgameruntime.rs; Role: Runtime exports, QueryApiImpl dispatch table, persistent-local-storage API
+  - File: src/dstorage.rs; Role: Xbox DirectStorage factory, file, status-array and queue objects
+  - File: src/d3d12x.rs; Role: d3d12_xs.dll: virtual-memory config, device creation over a PC D3D12 device, queues, fences, allocators, lists, DXGI bridge, frame pacing
+  - File: src/xrefs.rs; Role: The import-xrefs scanner
+  - File: src/render.rs, src/guest.rs, *_abi.rs; Role: Earlier D3D12 smoke and guest-DLL tests
+
+5. PLATFORM FACTS LEARNED THE HARD WAY
+--------------------------------------
+
+- TLS slot 0.
+  - MSVC compiles EXE code to read TLS as mov rax, gs:[58h]; mov rax, [rax] (slot 0, no _tls_index). GTA VI has about 8,700 of these.
+  - An EXE with a TLS directory always gets index 0. On this Windows build (11, 26300), KERNELBASE.dll takes index 0 when the EXE has none.
+  - Hence the launcher: its own TLS template is overwritten in memory with GTA's template before any game thread starts, and GTA's _tls_index is set to 0.
+  - Threads that existed before the patch keep the launcher's zero template. The launcher starts no threads of its own; only ntdll's loader workers exist.
+- A DLL with zero imports gets no TLS index. Windows sets up TLS only on the import-snapping path, so _tls_index stays 0 and aliases the EXE's block. The carrier keeps one kernel32 import for that reason.
+- no_std fixtures need -Copt-level=1 -Cdebug-assertions=off /NODEFAULTLIB. At opt-level 0 the debug checks pull in libcore, which then needs memcpy, _fltused and __CxxFrameHandler3. Large stack frames pull in __chkstk and memset, so use statics for buffers.
+- COM methods that return structs, as the game calls them: rcx = return buffer and rdx = this (the vtable is read through rdx), and the buffer is returned in rax. Seen on device slot 26.
+- Xbox D3D12 device slots 7–37 match PC ID3D12Device numbering; later slots diverge. Xbox DXGI vtables diverge too: the output's mode list is slot 21, where PC has it at 19.
+- Placeholder flags are the same values on Xbox and PC: MEM_RESERVE_PLACEHOLDER 0x40000, MEM_REPLACE_PLACEHOLDER 0x4000, VirtualFree with MEM_PRESERVE_PLACEHOLDER 0x2.
+- The game shares ucrtbase/vcruntime with the layer DLL. The CRT state is common to both.
+- Parallel tests share global state (xmem's PHYSICAL, the trap registry). Write tests that tolerate neighbors: for example, an address just past your reservation may be inside another test's reservation.
+
+6. REVERSE-ENGINEERING FINDINGS (PREFERRED BASE 0X140000000)
+------------------------------------------------------------
+
+Image
+- Size: 176 MiB; entry RVA 0x56a1ec8.
+- 598,282 DIR64 fixups and 299,257 unwind entries.
+- TLS: 5,248-byte template, 2 callbacks, 16-byte alignment.
+- 587 imports across 68 libraries.
+- Every import is called through a jmp [rip+IAT] thunk, and callers use call rel32 to the thunk. import-xrefs follows the thunks.
+
+Startup path
+- CRT startup → WinMain at 0x145a91bd0.
+- XGameRuntimeInitialize, via 0x1455dcf74 → 0x1455e2a70, loads xgameruntime.dll with LoadLibraryExW(…, 0x800/0xA00). It then takes these exports by name: QueryApiImpl, InitializeApiImpl, InitializeApiImplEx, InitializeApiImplEx2, UninitializeApiImpl, XErrorReport.
+  - Ex2 is called with (0x633600002712, 0x65f400001edd, flags, options).
+  - "Runtime not installed" is 0x89240101.
+
+XGameRuntime
+- Each API stub (161 of them, between 0x1455dca58 and 0x1455e2e76) calls the wrapper at 0x1455de048: QueryApiImpl(&guid, &guid_or_iid, &obj). It then calls obj vtable +0x18 onward and releases through +0x10.
+- REGDB_E_CLASSNOTREG is turned into 0x89240107 ("API not supported") and reported with XErrorReport.
+- Implemented: {f4faf4d4-2d04-4fce-b3e0-474a713a3e84}, slot 4 (size, char* path, size_t* used). This is the persistent-local-storage path, used as "%ssettings/" at 0x1422367c9, and is served as game-run\PersistentLocalStorage\.
+- Refused so far, and tolerated by the game:
+  - {073b7dcb-1fcf-4030-94be-e3c9eb623428} (from 0x1455dd7c1)
+  - {37e56907-2f10-41e8-b72f-36edb185331a}, iid bf2346b2-… (from 0x141cf8f0f)
+  - {01acd177-91f9-4763-a38e-ccbb55ce32e0} (from 0x14592582c)
+  - {af406016-e850-4aa8-a88d-2f3dcb9dac7e}, iid 0b9d556e-… (from 0x142237729)
+  - {03f0fe74-fdd9-4e5c-b630-f9339c47acc5}, iid 35f07670-…: slot 4 (ecx, rdx), called in the display setup at 0x142481d6d and from 0x145a38976
+- Identify a refused API from its stub's arguments and how the caller uses the result before implementing it.
+
+Device type
+- 0x1455deb88 reads HKLM\Software\Microsoft\Windows NT\CurrentVersion\OEM\ConsoleMode (DWORD).
+- Mapping: 0x60 → 6 (Series S), 0x64 → 7 (Series X), 0x68 → 8 (devkit); 0x10/0x20/0x21/0x30 → 2; 0x40 → 3; 0x50 → 4; 0x58 → 5. A missing value gives 1 (PC), which is what happens now.
+- The allowed set checked at 0x141e1cf84 is {1, 6, 7, 8}. 0x140075140 tests for Series S.
+- Not yet decided: whether to hook RegQueryValueExW (ADVAPI32 import) so the game reports Series X (0x64) and takes console code paths.
+
+xmem (full signatures and evidence are in src/xmem.rs)
+- Pages are 64 KiB. Page numbers are (index+1) << 4 and stay below 2^25 (GTA packs pfn >> 4 into 21 bits, 0x141e6c35b).
+- XMemVirtualAlloc(addr, size, type, attributes, protect) takes five arguments.
+- Protect values carry Xbox GPU bits above the low byte (0x800, 0x1000, 0x2000, 0x8000, 0x20000, 0x40000), which are dropped.
+- Physical memory is emulated with pagefile sections (one per allocation batch) plus placeholders that are split on map and merged on unmap.
+- Placeholder reserve and replace pieces are supported (descriptor-memory routine 0x141e86440).
+
+DirectStorage (XCRDAPI.dll!DStorageGetFactory, 0x141d8e4f0)
+- Factory IID: 62959d11-d45f-4884-a0a3-f7862ea243ae. Factory global: 0x1478f5e78.
+- Factory slots:
+
+  | slot | offset | call | site |
+  |---|---|---|---|
+  | 4 | +0x20 | OpenFile(wide path, iid, out) | 0x1428c8c1e |
+  | 5 | +0x28 | CreateStatusArray(capacity, name, iid, out) | 0x1428c9522 |
+  | 8 | +0x40 | staging buffer size, called with 0x2000000 | — |
+  | 10 | +0x50 | CreateQueue(desc, iid, out) | 0x1428c95c7 |
+
+- Queue description bytes: +0 u64, +8 u16 capacity, +0xa i8 priority, +0x10 name, +0x18 u64 = 1.
+- Queue, file and status-array slots are all traps — the request path still needs mapping.
+
+Package and data
+- The game opens G:\appdata0.rpf, common.rpf, movies.rpf, shaders.rpf, anim.rpf, data.rpf, levels.rpf, navmeshes.rpf, packs.rpf, textures.rpf, audio.rpf and script.rpf. They're in the install folder. G:\ = the install folder.
+- Engine device prefixes: common:, platform:, audio:, packcache:.
+- The install folder also holds gameos.xvd, MicrosoftGame.Config, and Xbox DLLs (chad.dll, Bink2Scarlett.dll, XCurl.dll, libHttpClient.GDK.dll, …). Those DLLs are never loaded; System32-only binding guarantees that.
+
+Graphics init
+- The routine is 0x142478440, called from 0x1419f4f4f. On failure it asserts at 0x1419f4f58.
+- It registers a window class (WndProc 0x14247a660), then CreateWindowExW(WS_OVERLAPPEDWINDOW, CW_USEDEFAULT) and ShowWindow.
+- D3D12XboxCreateDevice(NULL, &params, iid, &device) at 0x1424785b7. The params block is 0x50 bytes: +0 0x20004, +8 0x100000, +0x20/+0x24 option bytes, +0x28 1, +0x3c 0x20.
+- Device globals: 0x1475df048, with a copy at 0x148759d00.
+- D3D12ConfigureVirtualMemoryX(desc) at 0x141e1cfe0: a 32-byte desc where only +4 is set, to ceil(reservation / 16 GiB) + 2. A 24 GiB physical reservation follows it.
+
+Device slots mapped (src/d3d12x.rs):
+
+  - slot: 0; call: QueryInterface; notes: serves the DXGI bridge for PC IDXGIDevice 54ec77fa-… / IDXGIDevice1 (asked at 0x142481cd5)
+  - slot: 7; call: GetNodeCount; notes: PC numbering. The only slot-7 call seen was on the DXGI object, so this one is unconfirmed
+  - slot: 8; call: CreateCommandQueue
+  - slot: 9; call: CreateCommandAllocator
+  - slot: 12; call: CreateCommandList
+  - slot: 13; call: CheckFeatureSupport
+  - slot: 15; call: GetDescriptorHandleIncrementSize
+  - slot: 26; call: GetCustomHeapProperties; notes: the struct-return ABI from §5
+  - slot: 36; call: CreateFence; notes: called with flags SHARED
+  - slot: 37; call: GetDeviceRemovedReason
+  - slot: 48; call: Xbox queue creation; notes: same desc and IID as slot 8; used for COMPUTE queues
+  - slot: 73; call: Xbox CreateCommandList; notes: desc {0, 2, 1, 0}, read as type at +0 and node mask at +8 (FILL)
+  - slot: 78; call: SetFrameIntervalX-shaped; notes: (output NULL, 33333 µs, period 3, flags)
+  - slot: 79; call: ScheduleFrameEventX-shaped; notes: (type, offset µs, flags), types 0 and 2 seen
+
+- Queue flag 0x2 is Xbox-only and is dropped.
+- Command list:
+  - slots 9 (Close) and 10 (Reset) work.
+  - slots 131/132 are register-like GPU writes ((0x700000, 0, 0, mask) and (0xC3C0, 0x80020000, 0, mask)), logged and ignored.
+  - CreateCommandList/Reset with a non-null initial pipeline state are refused, because pipeline states aren't mapped yet.
+- Fence slots 8–10: GetCompletedValue, SetEventOnCompletion, Signal.
+- DXGI bridge: adapter slot 7 EnumOutputs, and output slot 21 = mode list (format, flags, &count, modes). Format 0 is answered with the R8G8B8A8 modes.
+
+7. WHERE IT STOPS NOW
+---------------------
+
+The latest run goes through: device and queue creation, display enumeration, frame pacing, and the descriptor-memory routine 0x141e86440. That routine reserves a placeholder, splits it, replaces the pieces with physical reservations, allocates pages and maps five regions. It then traps:
+
+    Unimplemented import: ID3D12DeviceX::slot 133 called from image+0x1e86853 (0x141e86853)
+
+The call at 0x141e8684c:
+
+  - argument: rcx; value: device
+  - argument: rdx; value: the GPU virtual address (the base of the mapped region)
+  - argument: r8; value: a D3D12_RESOURCE_DESC: Dimension BUFFER, Alignment 0, Width = region size, Height 1, Depth 1, Mips 1, from template 0x14615c340
+  - argument: r9d; value: 0xFFFFFFFF
+  - argument: [rsp+20h]; value: 0
+  - argument: [rsp+28h]; value: IID 0x1463fa690
+  - argument: [rsp+30h]; value: out pointer
+
+This is the shape of a placed-resource-at-GPU-address call (CreatePlacedResourceX-like); the success test is setns on the result. Confirm the exact argument order before implementing.
+
+8. WHAT TO DO NEXT (IN ORDER)
+-----------------------------
+
+1. Checkpoint. Ask the owner whether to commit; a lot of uncommitted work is at risk. Don't push without asking.
+2. Device slot 133: resources at a raw GPU address. Suggested design:
+   - Back the resource with the same memory the game mapped. Each xmem physical batch is a pagefile section (Section in src/xmem.rs).
+   - ID3D12Device3::OpenExistingHeapFromFileMapping(section handle) gives a D3D12 heap over that memory. CreatePlacedResource at the page offset then gives a buffer whose GPU accesses hit the game's CPU-visible pages.
+   - Map GPU VA → (section, offset) through xmem's views map. A resource must sit in contiguous pages of one section; detect when it doesn't and log it.
+   - This memory is system RAM over PCIe, which is fine for descriptors and uploads but not for render targets. GPU-only regions (protect 0x801 / NOACCESS) will later need VRAM-backed shadows.
+3. Raw descriptor memory. Xbox titles write RDNA2 hardware descriptors (T#/V#/S#, 32/16 bytes) directly into that memory, and PC D3D12 can't consume them.
+   - Plan: watch writes to descriptor regions (write-watch or page protection), decode the RDNA2 descriptors, and build PC SRV/UAV/sampler descriptors in shader-visible heaps.
+   - This is tied to shader translation, which has to index those heaps.
+4. Shader format. Inspect how shaders.rpf (411 MB) stores shaders, read-only. Rockstar RPF archives may be encrypted, and the AES keys would be in the exe. If shaders are precompiled RDNA2 ISA, a GPU code recompiler is the largest single piece of work. If they're DXIL-like, it's much smaller.
+5. DirectStorage requests. Map the queue slots (EnqueueRequest, Submit, status, signal) from call sites, then the request layout and the compression formats.
+   - With no crates available offline, zlib inflate (if used) has to be hand-written.
+   - Status arrays and fences must complete correctly or loading will hang.
+6. XGameRuntime. Identify the five refused GUIDs, plus any that show up later, from their stubs and callers, and implement what the game depends on: task queues, user sign-in, package queries and so on. Add entries to APIS in src/xgameruntime.rs.
+7. Device type decision. Decide whether to spoof ConsoleMode = 0x64 (Series X) so the game takes console paths. Weigh it against the PC paths it takes now.
+8. Remaining Xbox libraries (all traps today):
+   - libHttpClient.GDK (38)
+   - Bink2Scarlett (23)
+   - AcpHal (9)
+   - XboxBvhBuilder (7)
+   - xapu (5)
+   - chad (5)
+   - amd_fidelityfx_loader_xbox (4)
+   - xg_xs (2)
+   - D3D12SerializeVersionedRootSignature in d3d12_xs
+
+   XCRDAPI is reached through COM.
+
+9. PROGRESS ESTIMATE (OWNER'S YARDSTICK)
+----------------------------------------
+
+About 9% of "GTA VI at stable 60 FPS":
+- loading the exe is done (3% of 3%).
+- OS services are about 35% done (~5.3% of 15%).
+- D3D12 translation is about 5% done (~1.2% of 25%).
+- shaders (25–30%), audio/video (7%), performance (15%) and broad fixes (5%) haven't started.
+
+Report against the same table so the numbers stay comparable.

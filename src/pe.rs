@@ -12,6 +12,14 @@ pub struct Image {
     pub is_pe32_plus: bool,
     pub entry: u32,
     pub image_size: u32,
+    pub image_base: u64,
+    pub headers_size: u32,
+    /// SizeOfStackReserve: the main thread's stack size.
+    #[cfg_attr(not(all(windows, target_arch = "x86_64")), allow(dead_code))]
+    pub stack_reserve: u64,
+    pub relocations: Option<(u32, u32)>,
+    pub tls: Option<(u32, u32)>,
+    pub exceptions: Option<(u32, u32)>,
     pub sections: Vec<Section>,
     pub imports: Vec<Library>,
 }
@@ -22,10 +30,13 @@ pub struct Section {
     pub virtual_size: u32,
     pub raw_offset: u32,
     pub raw_size: u32,
+    pub characteristics: u32,
 }
 
 pub struct Library {
     pub name: String,
+    pub address_table: u32,
+    pub lookup_table: u32,
     pub symbols: Vec<Symbol>,
 }
 
@@ -92,6 +103,7 @@ pub fn read(file: &mut (impl Read + Seek)) -> io::Result<Image> {
             address: word32(&header, 12),
             raw_size: word32(&header, 16),
             raw_offset: word32(&header, 20),
+            characteristics: word32(&header, 36),
         };
         if u64::from(section.address) + u64::from(section.mapped_size()) > u64::from(image_size)
             || (section.raw_size != 0
@@ -112,6 +124,27 @@ pub fn read(file: &mut (impl Read + Seek)) -> io::Result<Image> {
     }
 
     let is_pe32_plus = directory_offset == 112;
+    let image_base = if is_pe32_plus {
+        u64::from_le_bytes(optional[24..32].try_into().unwrap())
+    } else {
+        u64::from(word32(&optional, 28))
+    };
+    let stack_reserve = if is_pe32_plus {
+        u64::from_le_bytes(optional[72..80].try_into().unwrap())
+    } else {
+        u64::from(word32(&optional, 72))
+    };
+    let directory = |index: usize| {
+        (directory_count > index)
+            .then(|| {
+                let offset = directory_offset + index * 8;
+                (word32(&optional, offset), word32(&optional, offset + 4))
+            })
+            .filter(|&(address, size)| address != 0 || size != 0)
+    };
+    let relocations = directory(5);
+    let tls = directory(9);
+    let exceptions = directory(3);
     let mut imports = Vec::new();
     if directory_count >= 2 {
         let address = word32(&optional, directory_offset + 8);
@@ -135,13 +168,32 @@ pub fn read(file: &mut (impl Read + Seek)) -> io::Result<Image> {
         is_pe32_plus,
         entry,
         image_size,
+        image_base,
+        headers_size,
+        stack_reserve,
+        relocations,
+        tls,
+        exceptions,
         sections,
         imports,
     })
 }
 
+impl Image {
+    /// File offset of `size` bytes at `address`, if one section's raw data
+    /// holds all of them.
+    #[cfg_attr(not(all(windows, target_arch = "x86_64")), allow(dead_code))]
+    pub fn file_offset(&self, address: u32, size: u32) -> Option<u64> {
+        let end = address.checked_add(size)?;
+        self.sections.iter().find_map(|section| {
+            (address >= section.address && end <= section.address + section.raw_size)
+                .then(|| u64::from(section.raw_offset) + u64::from(address - section.address))
+        })
+    }
+}
+
 impl Section {
-    fn mapped_size(&self) -> u32 {
+    pub fn mapped_size(&self) -> u32 {
         self.virtual_size.max(self.raw_size)
     }
 
@@ -179,12 +231,12 @@ impl<R: Read + Seek> ImportReader<'_, R> {
                     "import descriptor is missing its name or address table",
                 ));
             }
+            let lookup_table = if lookup == 0 { address_table } else { lookup };
             libraries.push(Library {
                 name: self.name(name)?,
-                symbols: self.symbols(
-                    if lookup == 0 { address_table } else { lookup },
-                    &mut remaining_symbols,
-                )?,
+                address_table,
+                lookup_table,
+                symbols: self.symbols(lookup_table, &mut remaining_symbols)?,
             });
         }
         Err(invalid("unterminated import directory"))
