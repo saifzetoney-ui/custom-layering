@@ -132,6 +132,10 @@ unsafe extern "system" fn handler(index: u32, caller: usize) -> ! {
         "Unimplemented import: {}",
         report.unwrap_or_else(|| format!("trap {index}"))
     );
+    terminate()
+}
+
+pub(crate) fn terminate() -> ! {
     // TerminateProcess skips DLL detach and atexit, which would run more
     // image code through the TLS carrier and the shared CRT.
     // SAFETY: Ending the current process has no preconditions.

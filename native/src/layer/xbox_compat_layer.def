@@ -1,0 +1,12 @@
+; Exports of xbox_compat_layer.dll: the launcher entry point and the Gaming
+; Runtime entry points the game resolves after loading xgameruntime.dll
+; (see src/core/xgameruntime.h).
+LIBRARY xbox_compat_layer
+EXPORTS
+    xbox_compat_launch
+    QueryApiImpl
+    InitializeApiImpl
+    InitializeApiImplEx
+    InitializeApiImplEx2
+    UninitializeApiImpl
+    XErrorReport

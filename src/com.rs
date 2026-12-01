@@ -13,6 +13,7 @@ use std::{
 };
 
 pub const S_OK: i32 = 0;
+pub const E_NOTIMPL: i32 = 0x8000_4001_u32 as i32;
 pub const E_POINTER: i32 = 0x8000_4003_u32 as i32;
 pub const E_NOINTERFACE: i32 = 0x8000_4002_u32 as i32;
 pub const E_INVALIDARG: i32 = 0x8007_0057_u32 as i32;
@@ -26,10 +27,11 @@ pub fn from_win32(code: u32) -> i32 {
     }
 }
 
-/// Header every host COM object begins with. `T` follows it in memory.
+/// COM vtable followed by optional ABI fields, the host header and state.
 #[repr(C)]
-pub struct Object<T> {
+pub struct Object<T, Prefix = ()> {
     vtable: *const usize,
+    pub(crate) prefix: Prefix,
     refs: AtomicU32,
     /// The IID the object was created for, if known. QueryInterface then
     /// answers only that and IUnknown; without one it answers anything.
@@ -74,8 +76,21 @@ impl<T> Object<T> {
         iid: Option<[u8; 16]>,
         value: T,
     ) -> *mut c_void {
+        Self::create_with_prefix(vtable, interface, iid, value, ())
+    }
+}
+
+impl<T, Prefix> Object<T, Prefix> {
+    pub fn create_with_prefix(
+        vtable: &'static [usize],
+        interface: &'static str,
+        iid: Option<[u8; 16]>,
+        value: T,
+        prefix: Prefix,
+    ) -> *mut c_void {
         Box::into_raw(Box::new(Object {
             vtable: vtable.as_ptr(),
+            prefix,
             refs: AtomicU32::new(1),
             iid,
             interface,
@@ -85,10 +100,10 @@ impl<T> Object<T> {
     }
 
     /// # Safety
-    /// `this` must point to a live `Object<T>`.
-    pub unsafe fn get<'a>(this: *mut c_void) -> &'a Object<T> {
+    /// `this` must point to a live object of this layout.
+    pub unsafe fn get<'a>(this: *mut c_void) -> &'a Self {
         // SAFETY: The caller's contract.
-        unsafe { &*this.cast::<Object<T>>() }
+        unsafe { &*this.cast::<Self>() }
     }
 }
 
@@ -100,11 +115,20 @@ pub unsafe extern "system" fn query_interface<T>(
     iid: *const c_void,
     out: *mut *mut c_void,
 ) -> i32 {
+    // SAFETY: The object uses the default layout.
+    unsafe { query_interface_with_prefix::<T, ()>(this, iid, out) }
+}
+
+unsafe extern "system" fn query_interface_with_prefix<T, Prefix>(
+    this: *mut c_void,
+    iid: *const c_void,
+    out: *mut *mut c_void,
+) -> i32 {
     if out.is_null() {
         return E_POINTER;
     }
     // SAFETY: `this` is a live Object<T>; `iid` is 16 bytes or null.
-    let (object, requested) = unsafe { (Object::<T>::get(this), read_iid(iid)) };
+    let (object, requested) = unsafe { (Object::<T, Prefix>::get(this), read_iid(iid)) };
     if let (Some(own), Some(requested)) = (object.iid, requested) {
         if requested != own && requested != IID_IUNKNOWN {
             static LOGGED: std::sync::Mutex<std::collections::BTreeSet<[u8; 16]>> =
@@ -129,29 +153,39 @@ pub unsafe extern "system" fn query_interface<T>(
     }
     // SAFETY: `this` is a live Object<T> and `out` is writable.
     unsafe {
-        add_ref::<T>(this);
+        add_ref_with_prefix::<T, Prefix>(this);
         *out = this;
     }
     S_OK
 }
 
 pub unsafe extern "system" fn add_ref<T>(this: *mut c_void) -> u32 {
+    // SAFETY: The object uses the default layout.
+    unsafe { add_ref_with_prefix::<T, ()>(this) }
+}
+
+unsafe extern "system" fn add_ref_with_prefix<T, Prefix>(this: *mut c_void) -> u32 {
     // SAFETY: `this` is a live Object<T>.
-    unsafe { Object::<T>::get(this) }
+    unsafe { Object::<T, Prefix>::get(this) }
         .refs
         .fetch_add(1, Ordering::AcqRel)
         + 1
 }
 
 pub unsafe extern "system" fn release<T>(this: *mut c_void) -> u32 {
+    // SAFETY: The object uses the default layout.
+    unsafe { release_with_prefix::<T, ()>(this) }
+}
+
+pub(crate) unsafe extern "system" fn release_with_prefix<T, Prefix>(this: *mut c_void) -> u32 {
     // SAFETY: `this` is a live Object<T>.
-    let left = unsafe { Object::<T>::get(this) }
+    let left = unsafe { Object::<T, Prefix>::get(this) }
         .refs
         .fetch_sub(1, Ordering::AcqRel)
         - 1;
     if left == 0 {
         // SAFETY: The last reference is gone; `create` boxed this object.
-        drop(unsafe { Box::from_raw(this.cast::<Object<T>>()) });
+        drop(unsafe { Box::from_raw(this.cast::<Object<T, Prefix>>()) });
     }
     left
 }
@@ -160,10 +194,18 @@ pub unsafe extern "system" fn release<T>(this: *mut c_void) -> u32 {
 /// `methods` at their slot numbers, and a named trap everywhere else. The
 /// table lives for the rest of the process.
 pub fn vtable<T>(interface: &str, slots: usize, methods: &[(usize, usize)]) -> &'static [usize] {
+    vtable_with_prefix::<T, ()>(interface, slots, methods)
+}
+
+pub(crate) fn vtable_with_prefix<T, Prefix>(
+    interface: &str,
+    slots: usize,
+    methods: &[(usize, usize)],
+) -> &'static [usize] {
     let mut table = vec![0usize; slots];
-    table[0] = query_interface::<T> as *const () as usize;
-    table[1] = add_ref::<T> as *const () as usize;
-    table[2] = release::<T> as *const () as usize;
+    table[0] = query_interface_with_prefix::<T, Prefix> as *const () as usize;
+    table[1] = add_ref_with_prefix::<T, Prefix> as *const () as usize;
+    table[2] = release_with_prefix::<T, Prefix> as *const () as usize;
     for &(slot, address) in methods {
         table[slot] = address;
     }

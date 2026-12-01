@@ -1,6 +1,117 @@
 HANDOFF: XBOX SERIES COMPATIBILITY LAYER (GTA VI)
 =================================================
 
+0. CURRENT STATE (2026-12-01) — READ THIS FIRST; SECTIONS 7-9 ARE OLDER
+----------------------------------------------------------------------
+
+The live code is the C++20 layer in native/ (the Rust crate in src/ is the
+older reference). Build: `cmake --build build --config Release --parallel`
+in native/; tests: build/bin/Release/xbox_compat_tests.exe (60 pass, including
+GPU tests of translated console compute and graphics). Game:
+build/bin/Release/xbox-compat.exe game-run <game exe> (logs to
+stdout/stderr; runtime data in build/bin/Release/game-run/). Nothing is
+committed; commit only when the owner asks. GPU counters verify both startup
+draws rasterize across the full 4K target. Sampled present output remains black.
+Playable gameplay and 60 rendered FPS have yet to be verified.
+
+Shader translator (native/src/shader/): rdna2.* decoder (100% of 3,744
+programs), operands.* register rules, ir.* pruned SSA (100%, verified),
+bindings.* descriptor/address origins, hlsl.* lowering to HLSL (wave-exact
+emulation, structured control flow, bindless contract documented at the top
+of hlsl.h), dxc.* compiles with the Windows SDK's dxcompiler.dll — in a child
+process (`xbox-compat dxc-compile`) because DXC crashes in the title process.
+Design notes: docs/ARCHITECTURE-AUDIT.md, docs/GRAPHICS-PIPELINES.md, and the
+memory note "shader-backend-decision".
+
+Compute: translated at PSO creation (d3d12_translate.cpp translate_compute),
+cached in game-run/shader-cache (prefill offline: `xbox-compat shader-cache
+game-run/shaders game-run/shader-cache`; 2,586/2,682 cached). Descriptor
+shadowing + translation heaps + descriptor memory in d3d12_translate.cpp;
+compute/graphics root state is record-only in d3d12_list.cpp and bound per
+dispatch/draw. The game runs its frame loop on translated compute.
+
+Graphics (in progress, the 52%→60% stage): the title builds ~4,000 pipelines
+via device slot 57 DeserializeGraphicsPipelineStateX (format and decoded
+registers in docs/GRAPHICS-PIPELINES.md). Implemented and building: slot 57
+returns a pipeline compiled asynchronously (translate_graphics / CompilePool),
+PC pipelines made per draw for the bound RT/DSV formats and topology
+(bind_graphics), per-stage root constants, vertex-buffer and root-view tables
+in descriptor memory, draws skip pipelines still compiling. Offline check:
+`xbox-compat pipeline-compile game-run/pipelines <out>` → 256/256 dumped
+pipelines compile (dump with XBOX_COMPAT_DUMPPIPELINES=1).
+
+Device slot 55 (offset 0x1b8) is implemented: "create pipeline variant"
+(base pipeline, override count, override records, REFIID, out), called by
+the title's pipeline cache at 0x14247a5c2 (function 0x142479f40) when a cached
+pipeline is needed under another variant key. The variant shares the base's
+translation; override records are logged ("slot 55 pipeline variant") and not
+decoded yet (they look like per-RT blend overrides: 1 record, words like
+00000002 ... 00000004 0000000f).
+
+LATEST VERIFIED GRAPHICS RUN (native/build/bin/Release/continue-extended-sdr.stderr.log):
+Used XBOX_COMPAT_GUESTSTAGINGVIEWS=1, XBOX_COMPAT_TRACEGRAPHICSTABLES=1,
+XBOX_COMPAT_TRACEPRESENTPIXELS=1 and a 5000 ms DXC timeout override. Both
+startup pipelines eec2ef8982c88f41 and 698dd296639d1efa completed three vertex
+invocations, emitted two geometry primitives and ran 8,294,400 pixel shader
+invocations per draw. The compositor targets the textures PresentX passes to
+DXGI. A 32x32 grid was black at frames 1, 30, 120, 300, 600, 1200, 1800 and
+2400. This run ended at its 91-second diagnostic limit. The launcher process
+peaked at 16.36 GiB working set and reached 17.74 GiB sampled private bytes.
+See continue-extended-sdr.measurement.log. These are startup process values,
+not total system commit, VRAM or gameplay memory.
+
+At 0x141cf32fa the title extends CreateDescriptorHeap with its CPU backing
+base at desc+0x10 and byte size at +0x18. It stores the returned native GPU
+base minus native CPU base at 0x141cf3395, then applies that delta to its own
+CPU backing. Depending on backing allocations, the title passes a full
+64-bit address or the low dword. Handle 0xee7ccfea0 relative to base
+0xee7170fa0 gives index 0x5af78 at a 32-byte stride. The resolver also
+supports full PC handles and aligned 32-bit wraparound.
+
+The title copies 32-byte resource views into its tables at 0x144d9f055 and
+0x144d9f1a3. The trace in continue-stage-provenance.stderr.log identifies
+the 4K source view as the same descriptor written by slot 18. On the opt-in
+path, the layer owns the CPU copies and remaps calls into the native heap.
+The shader-visible heap writes a heap cookie, slot and generation for each
+view, so an inline copy can resolve to its original translated GPU descriptor.
+Staged linear SRVs and CBVs encode their buffer ranges for the raw-view path.
+The startup calls preserve the two small unaligned CBVs and bind the texture
+at PS table 0 dword 8. This has been tested on the title's 32-byte descriptor
+stride and the observed same-heap copies. Other descriptor layouts and
+resource lifetime patterns still need coverage.
+
+Console IA topology 17 is RECTLIST. The PC pipeline assembler now uses
+triangle-list input and inserts a geometry stage which emits the fourth
+corner and vertex attributes. It preserves normal PC topologies. The AMD
+primitive values are documented in the VGT_PRIMITIVE_TYPE register reference.
+
+A temporary trace in continue-rect-color.stderr.log captured zero in the
+first float4 of the untextured startup draw's 96-byte CBV. Asset/content
+production is the next graphics question. Several compute shaders have
+unresolved address lowering. For shader a282f73c540f5655 (dump
+cbb6953b177d79d4.dxil), excessive nesting in generated HLSL now falls back
+to the block dispatcher. The compilation still exceeds the 5-second test
+budget. Isolated DXC subprocesses have a 20-second default timeout and a
+Windows job assigned at process creation so they exit with the layer.
+The longer pre-timeout run faulted
+in amdxc64.dll during driver shader compilation (continue-rect-long.stderr.log).
+That fault has no confirmed shader ID yet. The formerly failing graphics
+pipeline 5953687e7fdce355 (dump 0002.bin) compiled offline after recovering
+the position-only VS's fetch ABI from its prologue when the packet register
+fields are blank. This verifies compilation only.
+
+The XGameRuntime layer now answers IXNetworkingImpl2 slot 15 as initialized
+with no connection and IXDisplayImpl slot 4 as HDR disabled for the SDR swap
+chain. The title no longer emits the dependency errors from those stubs.
+Remaining reported classes include threading, XUser, XPackage and
+accessibility. The repeated threading caller is a time-sensitive-thread
+assert (slot 29), and package/user functions require their own ABI and
+behavior analysis. The trace in continue-sdr-runtime.stderr.log confirms
+the main RPF files and loose terrain/UI data files open successfully.
+
+Owner rules still apply: never modify or copy the game exe; commit only when
+asked; no downloads without permission; reply style per AGENTS.md (wsp).
+
 This file is for the next agent working in this repository. It covers the goal, the rules the owner set, how the code is laid out, every reverse-engineering finding so far with the game addresses it came from, the current stopping point, and what to do next. README.md is the user-facing documentation; this file adds the working notes behind it.
 
 1. GOAL AND RULES
@@ -10,7 +121,7 @@ Goal: run the owner's Xbox Series X|S build of GTA VI on Windows, eventually at 
 
 Rules from the owner, still in force:
 
-- The project lives at C:\Users\saif\Documents\custom encoder\own-compatibility-layer. GitHub: saifzetoney-ui/custom-layering. Only the initial commit was pushed. Everything described here is uncommitted: about 20 new files under src/ and fixtures/, plus edits to existing ones. Commit or push only when the owner asks.
+- The project lives at C:\Users\saif\Documents\custom encoder\own-compatibility-layer. GitHub: saifzetoney-ui/custom-layering. The initial commit is on main (9e37c50). The startup checkpoint is on game-run-checkpoint and origin/game-run-checkpoint (eba699e). Changes after that checkpoint are local. Commit or push only when the owner asks.
 - Keep the implementation independent of VIctory. Other projects may be used as references only. Record the origin and license of any code you take from elsewhere.
 - The game executable is C:\Users\saif\Documents\mygame\mygame\game\game_scarlett_master.exe.
   - Leave it where it is. Never modify it, never copy it into the repo, and never commit game files.
@@ -36,7 +147,8 @@ Rules from the owner, still in force:
 - The shell is Git Bash. Prefix commands that pass /FLAGS to MSVC tools with MSYS_NO_PATHCONV=1, or the flags get rewritten as paths.
 - There is no GDK. The Xbox GDK reference on learn.microsoft.com is NDA-gated, so every Xbox signature here was derived from GTA VI's own call sites.
 
-    cargo test --locked --offline                                   # 28 tests, all passing
+    cargo test --locked --offline                                   # 33 passed, 3 GPU tests opt-in
+    cargo test --locked --offline d3d12x::tests -- --ignored --nocapture # GPU tests
     cargo clippy --locked --offline --all-targets -- -D warnings    # clean
     cargo build --release --locked --offline
     target/release/xbox-compat.exe loader-smoke                     # probes: entry point, TLS, relocations
@@ -191,80 +303,102 @@ Device slots mapped (src/d3d12x.rs):
   - slot: 9; call: CreateCommandAllocator
   - slot: 12; call: CreateCommandList
   - slot: 13; call: CheckFeatureSupport
+  - slot: 14; call: CreateDescriptorHeap; notes: returns wrapped ID3D12DescriptorHeapX (slots 9/10 GetCPU/GPUDescriptorHandleForHeapStart); site 0x141cf32fa, IID 8efb471d-…
   - slot: 15; call: GetDescriptorHandleIncrementSize
+  - slot: 16; call: CreateRootSignature; notes: returns PC ID3D12RootSignature directly; site 0x140fa0b34
+  - slot: 17; call: CreateConstantBufferView; notes: site 0x14247927a (game skips inline RDNA2 write and takes vtable path when [device+0x18] != 0)
+  - slot: 18; call: CreateShaderResourceView; notes: site 0x140164efb
+  - slot: 19; call: CreateUnorderedAccessView; notes: site 0x141647610
+  - slot: 20; call: CreateRenderTargetView; notes: site 0x140cc29e4
+  - slot: 24; call: CopyDescriptorsSimple; notes: site 0x144ecc87e
+  - slot: 25; call: GetResourceAllocationInfo; notes: struct-return ABI; normalizes Xbox tiling layouts >= 4 and high flags; site 0x14034413f / 0x140344182
   - slot: 26; call: GetCustomHeapProperties; notes: the struct-return ABI from §5
+  - slot: 27; call: CreateCommittedResource; notes: site 0x142481bce
   - slot: 36; call: CreateFence; notes: called with flags SHARED
   - slot: 37; call: GetDeviceRemovedReason
+  - slot: 39; call: CreateQueryHeap; notes: returns PC ID3D12QueryHeap directly; site 0x142481b2b
+  - slot: 41; call: CreateCommandSignature; notes: maps Xbox 12-byte indirect type 105 (0x69) to DISPATCH; site 0x14247954e / 0x1424795c6
   - slot: 48; call: Xbox queue creation; notes: same desc and IID as slot 8; used for COMPUTE queues
+  - slot: 61; call: CreateSamplerX; notes: decodes 0x54-byte Xbox sampler desc from 0x1412b96b0 to PC D3D12_SAMPLER_DESC; site 0x1412b9818
+  - slot: 70; call: CreateShaderResourceViewX; notes: 40-byte SRV desc + GPU VA at +0x28; places buffer on xmem backing when available; site 0x144ecc81b
   - slot: 73; call: Xbox CreateCommandList; notes: desc {0, 2, 1, 0}, read as type at +0 and node mask at +8 (FILL)
+  - slot: 74; call: register_virtual_memory_x (FILL name); notes: (va, page_count, out_gpu_va) writes *out = va after XMemMapPhysicalPages; site 0x141e6c2bb
   - slot: 78; call: SetFrameIntervalX-shaped; notes: (output NULL, 33333 µs, period 3, flags)
   - slot: 79; call: ScheduleFrameEventX-shaped; notes: (type, offset µs, flags), types 0 and 2 seen
+  - slot: 127; call: Xbox CreateCommittedResource3-shaped; notes: maps D3D12_BARRIER_LAYOUT initial layout to D3D12_RESOURCE_STATES; strips HEAP_FLAG_ALLOW_DISPLAY (0x8) and Xbox tiling/flags; site 0x14193e1b4
+  - slot: 133; call: create buffer over an Xbox virtual address; notes: verified at 0x141e8684c. Supports a buffer backed by a contiguous range of pages in one xmem section. See §7.
 
 - Queue flag 0x2 is Xbox-only and is dropped.
 - Command list:
   - slots 9 (Close) and 10 (Reset) work.
   - slots 131/132 are register-like GPU writes ((0x700000, 0, 0, mask) and (0xC3C0, 0x80020000, 0, mask)), logged and ignored.
-  - CreateCommandList/Reset with a non-null initial pipeline state are refused, because pipeline states aren't mapped yet.
+  - CreateCommandList/Reset accept the layer's wrapped native PSOs. Xbox shader translation remains pending.
 - Fence slots 8–10: GetCompletedValue, SetEventOnCompletion, Signal.
 - DXGI bridge: adapter slot 7 EnumOutputs, and output slot 21 = mode list (format, flags, &count, modes). Format 0 is answered with the R8G8B8A8 modes.
 
-7. WHERE IT STOPS NOW
----------------------
+7. VERIFIED STARTUP CHECKPOINT
+------------------------------
 
-The latest run goes through: device and queue creation, display enumeration, frame pacing, and the descriptor-memory routine 0x141e86440. That routine reserves a placeholder, splits it, replaces the pieces with physical reservations, allocates pages and maps five regions. It then traps:
+Release probes have passed graphics initialization and submitted a 3840x2160 SDR startup frame through the Windows DXGI swapchain. They created a 460,800-byte placed buffer and a 16-byte UAV slice over the game's shared memory. A GPU test verifies that the hardware reads the original values through an unaligned slice backed by the aligned parent buffer.
 
-    Unimplemented import: ID3D12DeviceX::slot 133 called from image+0x1e86853 (0x141e86853)
+    D3D12: presented a 3840x2160 SDR frame through DXGI
+    D3D12: created 16-byte shared buffer slice at offset 0x6fc0
+    Unimplemented import: ID3D12GraphicsCommandListX::slot 24 called from image+0x329a1 (0x1400329a1 at the preferred base)
+    Game process exited with 0xc0de0001
 
-The call at 0x141e8684c:
+The furthest confirmed title probe is target/release/resume-index47-traced.stderr.log. It passed slot 75 (depth override) and slot 47 (index-buffer binding) before hitting slot 24 (stencil reference), which is now implemented. Later runs stopped earlier and have yet to verify the new stencil mapping in the title. Gameplay, a repeatable scene and FPS remain unverified.
 
-  - argument: rcx; value: device
-  - argument: rdx; value: the GPU virtual address (the base of the mapped region)
-  - argument: r8; value: a D3D12_RESOURCE_DESC: Dimension BUFFER, Alignment 0, Width = region size, Height 1, Depth 1, Mips 1, from template 0x14615c340
-  - argument: r9d; value: 0xFFFFFFFF
-  - argument: [rsp+20h]; value: 0
-  - argument: [rsp+28h]; value: IID 0x1463fa690
-  - argument: [rsp+30h]; value: out pointer
+- List slot 20 forwards IASetPrimitiveTopology. Slot 34 forwards SetGraphicsRootSignature. Slot 126 forwards supported variable-rate shading through ID3D12GraphicsCommandList5, with a 1x1 fallback for unsupported settings. The layer restores this state when splitting a list around a memory wait.
+- List slots 12/13 forward compatible indexed and non-indexed draws. Slots 21–24 forward viewports, scissor rectangles, blend factor and stencil reference. Slot 47 resolves index views in registered buffer ranges. Slot 50 snapshots native RTV/DSV descriptors into list-owned heaps. These bindings are replayed after a list split.
+- Slot 75 at 0x14003281a records the depth-order flag drawn from bit 6 of the Xbox pipeline byte at +0x55. Slot 142 at 0x1400329e3 records the Xbox quad sample mask. Draws requiring a forced depth order or a non-default quad mask stop with a diagnostic until corresponding shader/pipeline behavior is implemented. PC HLSL earlydepthstencil only covers forced early testing and is insufficient to identify the Xbox override's ordering mode.
+- The GPU test gpu_draws_translated_pixel_shader_with_guest_rasterizer_and_index_state reads a synthetic Xbox XDAT/FSSM pixel program, translates its constant color export to HLSL, compiles it, and creates a pipeline through slot 86. It submits both draw forms across a list split and checks all 64 output pixels after replacing the source RTV descriptor.
+- Title inline code compares the command cursor at +0x18 with limits including +0x30. An earlier build treated host metadata as those fields and faulted at 0x140032596. A dedicated Xbox-facing prefix now sets cursor and limits to zero to route commands to the vtable. Title writes at +0x544..+0x564 hit the prefix and host state lives after it. The observed offsets are checked at compile time. The full Xbox layout is still unknown.
+- Device slot 133 shares physically contiguous xmem ranges with D3D12. Smaller buffer views alias a parent placed at a valid alignment. Slot 70 still emits null SRVs when no compatible shared buffer view exists.
+- Device slot 86 takes a D3D12_PIPELINE_STATE_STREAM_DESC of 0x2b0 bytes at 0x142479a87, plus IID and output pointer. It validates compatible PC streams using the size and alignment of native D3D12 types and correct mesh-shader enum values. Xbox graphics cache records at slot 57 and unsupported Xbox shader bytecode remain separate blockers.
+- src/shader.rs recognizes Xbox XDAT/XBCH/FSSM containers, extracts native shader code, and can lower a narrow RDNA2 pixel subset to HLSL. Supported instructions are constant/register v_mov_b32, a full uncompressed MRT0 export, and s_endpgm. It rejects all other instructions with their first word and byte offset. The title pipeline still refuses Xbox bytecode. XBOX_COMPAT_TRACE_PSO=1 shows whether a title pixel program fits the subset. The six programs examined in resume-to25-shaders.stderr.log contain unsupported instructions.
+- src/dstorage.rs implements initial file queues, submissions, status arrays and zlib inflate. Startup opens archives and creates queues. Full game streaming remains unverified.
+- Current correctness baseline uses a fresh PC allocator on reset, preserves ordering around split list memory waits, and waits for GPU completion during submission to protect resource lifetime. Fence slot 12 mirrors completion values for guest CPU reads. These waits can dominate performance once rendering begins.
+- Unresolved startup diagnostics include the descriptor-heap VA mismatch at 0x141cf336c, the assert at 0x14247af2d, null SRVs, and XGameRuntime dependency error 0x89240107.
+- Several runs failed to allocate the 99,776-page pool (about 6.09 GiB) before a guest null read at 0x1455aa6f0. Diagnostics now record CreateFileMappingW HRESULT and Windows commit headroom. The allocation returned 0x800705AA with about 6.10 GiB of headroom and 0x800705AF with about 1.17 GiB of headroom. Short retries cover transient failures without changing page file settings. The disk-backed experiment preserved CPU aliases but native D3D12 heap import returned 0x80070057, so it was removed.
+- A distinct run presented at 4K but failed opening an xmem-backed GPU heap with 0x8007000E before a guest null read at 0x1406eb759. In target/release/resume-to25-final.stderr.log, PC command-list Close returned 0x8007000E at title return address 0x1417f6d4b. Graphics initialization failed and the title later read null at 0x145eb24bf. The other failure, allocating the 6.09 GiB pool, recurred in resume-to25-baseline.stderr.log with 4,545,777,664 bytes of Windows commit headroom. These runs stopped before the stencil checkpoint.
+- VirtualFree now holds the physical-memory lock until release bookkeeping completes, so a newly reused address keeps its own placeholder layout. The previously intermittent split-reservation test passed in 20 consecutive full library test runs after this change.
+- Native command lists and allocators are now created on first recorded command. Empty title lists can close, reset, and submit without allocating native backing. resume-deferred-trace.stderr.log got past the earlier Close error and reached shader inspection before failing the page pool allocation (error 1455, roughly 63 MiB of commit headroom). Later probes failed even earlier while committing a 563 MiB region (error 1455, resume-deferred-final.stderr.log). No system settings were changed.
+- Slot 25 binds wrapped PC pipeline states, retains them through submission, and replays the last binding across a split. The translated draw test now binds via slot 25, releases the wrapper before submission, and submits empty lists alongside the real draw without creating native backing for them.
+- The shader decoder accepts 32-bit and 64-bit V_NOP. The earliest pixel program in resume-deferred-trace.stderr.log began with the VOP3 V_NOP opcode, 0xd580c63d. The GPU fixture checks that a 64-bit V_NOP preserves the translated pixel result and a unit test rejects truncation. Full title shader translation still needs another trace with enough commit headroom.
 
-This is the shape of a placed-resource-at-GPU-address call (CreatePlacedResourceX-like); the success test is setns on the result. Confirm the exact argument order before implementing.
+8. WHAT TO DO NEXT
+------------------
 
-8. WHAT TO DO NEXT (IN ORDER)
------------------------------
+Continuation for Opus, 2026-11-30. The owner asked to continue toward the rough 30% milestone and to finish and verify each implementation step. Use the existing local game-run-checkpoint working tree. Preserve the existing launcher and game files. The last code checkpoint passed 33 regular tests, all 3 opt-in GPU tests, Clippy, and the locked offline release build.
 
-1. Checkpoint. Ask the owner whether to commit; a lot of uncommitted work is at risk. Don't push without asking.
-2. Device slot 133: resources at a raw GPU address. Suggested design:
-   - Back the resource with the same memory the game mapped. Each xmem physical batch is a pagefile section (Section in src/xmem.rs).
-   - ID3D12Device3::OpenExistingHeapFromFileMapping(section handle) gives a D3D12 heap over that memory. CreatePlacedResource at the page offset then gives a buffer whose GPU accesses hit the game's CPU-visible pages.
-   - Map GPU VA → (section, offset) through xmem's views map. A resource must sit in contiguous pages of one section; detect when it doesn't and log it.
-   - This memory is system RAM over PCIe, which is fine for descriptors and uploads but not for render targets. GPU-only regions (protect 0x801 / NOACCESS) will later need VRAM-backed shadows.
-3. Raw descriptor memory. Xbox titles write RDNA2 hardware descriptors (T#/V#/S#, 32/16 bytes) directly into that memory, and PC D3D12 can't consume them.
-   - Plan: watch writes to descriptor regions (write-watch or page protection), decode the RDNA2 descriptors, and build PC SRV/UAV/sampler descriptors in shader-visible heaps.
-   - This is tied to shader translation, which has to index those heaps.
-4. Shader format. Inspect how shaders.rpf (411 MB) stores shaders, read-only. Rockstar RPF archives may be encrypted, and the AES keys would be in the exe. If shaders are precompiled RDNA2 ISA, a GPU code recompiler is the largest single piece of work. If they're DXIL-like, it's much smaller.
-5. DirectStorage requests. Map the queue slots (EnqueueRequest, Submit, status, signal) from call sites, then the request layout and the compression formats.
-   - With no crates available offline, zlib inflate (if used) has to be hand-written.
-   - Status arrays and fences must complete correctly or loading will hang.
-6. XGameRuntime. Identify the five refused GUIDs, plus any that show up later, from their stubs and callers, and implement what the game depends on: task queues, user sign-in, package queries and so on. Add entries to APIS in src/xgameruntime.rs.
-7. Device type decision. Decide whether to spoof ConsoleMode = 0x64 (Series X) so the game takes console paths. Weigh it against the PC paths it takes now.
-8. Remaining Xbox libraries (all traps today):
-   - libHttpClient.GDK (38)
-   - Bink2Scarlett (23)
-   - AcpHal (9)
-   - XboxBvhBuilder (7)
-   - xapu (5)
-   - chad (5)
-   - amd_fidelityfx_loader_xbox (4)
-   - xg_xs (2)
-   - D3D12SerializeVersionedRootSignature in d3d12_xs
+Latest host snapshot before handoff: 32 GB installed physical RAM, 91.7 GiB of system-wide committed memory against a 95.2 GiB limit, about 3.5 GiB of headroom. Automatic page-file management was off. C:\pagefile.sys had a 40 GiB initial size and a 64 GiB maximum and was allocated at 64 GiB. No Windows settings were changed. The 6.09 GiB request was one startup pool. The rough 11–12 GiB startup estimate for the title and layer together comes from the large allocations observed in logs. A per-process peak, physical working set, and gameplay memory usage were never measured.
 
-   XCRDAPI is reached through COM.
+1. Recheck Windows commit before launching. The suggested test target is at least 10 GiB of free commit at idle, with additional headroom useful for startup. A restart before reopening memory-heavy apps or a system-managed page file was discussed with the owner. Confirm the current state before assuming either happened. Use the isolated game-run command with XBOX_COMPAT_TRACE_XMEM=1 and XBOX_COMPAT_TRACE_PSO=1, and retain separate stdout and stderr logs. Reproduce the stencil checkpoint, confirm whether the title passes slot 24, and diagnose the next named stop. Keep the historical 0x8007000E command-list Close failure separate from page-pool allocation failures. If the run succeeds far enough, sample process Private Bytes and Working Set separately to replace the startup memory estimate.
+2. Keep checking Xbox-facing command-list offsets as new call sites emerge. Preserve bound state when a list is split. Determine how the affected Xbox pixel shaders use the depth-order flag and quad sample mask before rendering draws that request those features.
+3. Use XBOX_COMPAT_TRACE_PSO=1 to identify the first unsupported instructions in the title pixel programs. Expand the translation to match those shaders and verify results on D3D12. Resolve raw Xbox descriptor tables and slot 70 address mapping with that shader binding model.
+4. Verify DirectStorage request layouts and ordered completions as the title exercises more of the queue. Continue mapping missing XGameRuntime and audio/video interfaces as needed.
 
-9. PROGRESS ESTIMATE (OWNER'S YARDSTICK)
-----------------------------------------
+9. PROGRESS
+-----------
 
-About 9% of "GTA VI at stable 60 FPS":
-- loading the exe is done (3% of 3%).
-- OS services are about 35% done (~5.3% of 15%).
-- D3D12 translation is about 5% done (~1.2% of 25%).
-- shaders (25–30%), audio/video (7%), performance (15%) and broad fixes (5%) haven't started.
+The last reported estimate was around 20% toward the owner's 60 FPS goal. Synthetic shader translation, deferred command lists and dynamic pipeline binding are now verified on the GPU. The 25% and 30% checkpoints remain open. Windows commit exhaustion blocks repeatable title startup and gameplay FPS remains unmeasured.
 
-Report against the same table so the numbers stay comparable.
+10. PERFORMANCE ROADMAP
+-----------------------
+
+Start with timing the existing startup path. Capture repeatable scene frame times once gameplay renders, including GPU timestamps, submit and fence waits, copy throughput, local VRAM budget and 95th/99th-percentile frame times. At 60 rendered FPS the frame budget is 16.67 ms. Use PIX for timing, Radeon GPU Profiler for the AMD test system, VTune or PIX for CPU analysis, and Nsight Graphics on NVIDIA hardware.
+
+- DXR. Decode supported Xbox geometry and instance metadata, then build fresh BLAS and TLAS with the PC driver. Serialized acceleration structures depend on the driver and device. Validate ray hits using synthetic geometry before attempting a game scene.
+- Allocation and streaming. Evaluate D3D12MA for host-owned default heaps and preserve guest CPU/GPU aliasing where required. Use a persistent upload ring with fence-based retirement. Measure dedicated copy queue overlap and synchronize dependencies before graphics uses the data.
+- 8 GB cards. Track the changing local-memory budget with DXGI QueryVideoMemoryInfo or D3D12MA GetBudget. Treat 85% as an initial threshold and tune it with memory pressure and hysteresis. Evict and MakeResident operate on resources or heaps. For mip-level control, use tiled residency or substitute smaller textures. Mip 0 is the largest mip and can have any supported dimensions.
+- CPU. Profile waits and translation first. Parallelize layer-owned work where it scales and consider oneTBB if it improves the measured workload. The Xbox executable already runs x86-64 code. LLVM is a candidate for layer-generated translation only if profiling justifies it. Measure WaitOnAddress, SRWLOCK or physical-core affinity changes before adopting them.
+- Submission and assets. Reuse descriptor tables with versioned descriptor contents and fence-safe lifetimes. Batch barriers while preserving resource ordering. Validate a CPU decoder for GFX10 tiling and BCPack with known inputs and benchmark a compute port only after the streaming path is measurable.
+
+References
+- AMD RDNA2 shader instruction set — https://docs.amd.com/v/u/en-US/rdna2-shader-instruction-set-architecture
+- DirectX Raytracing specification — https://microsoft.github.io/DirectX-Specs/d3d/Raytracing.html
+- D3D12 Memory Allocator — https://gpuopen.com/d3d12-memory-allocator/
+- DXGI memory budget — https://learn.microsoft.com/windows/win32/api/dxgi1_4/ns-dxgi1_4-dxgi_query_video_memory_info
+- D3D12 enhanced barriers — https://microsoft.github.io/DirectX-Specs/d3d/D3D12EnhancedBarriers.html
+- PIX timing captures — https://devblogs.microsoft.com/pix/timing-captures/
+- Radeon GPU Profiler — https://gpuopen.com/rgp/

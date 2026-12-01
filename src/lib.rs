@@ -25,9 +25,13 @@ pub mod loader;
 mod paths;
 pub mod pe;
 #[cfg(all(windows, target_arch = "x86_64"))]
+mod present;
+#[cfg(all(windows, target_arch = "x86_64"))]
 mod process;
 #[cfg(windows)]
 pub mod render;
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod shader;
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod tls;
 #[cfg(all(windows, target_arch = "x86_64"))]

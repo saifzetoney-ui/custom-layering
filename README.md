@@ -1,5 +1,10 @@
 # Xbox Series compatibility layer
 
+The active implementation is the C++20 layer in `native/`. See
+[`HANDOFF.txt`](HANDOFF.txt)
+for the build and current GTA VI checkpoint. The Rust commands below apply
+to the earlier reference implementation.
+
 This independent Rust project targets Xbox Series X|S compatibility on Windows. It includes a read-only PE inspector, a Direct3D 12 host smoke test, and native x64 guest tests for timing and graphics.
 
 ```powershell

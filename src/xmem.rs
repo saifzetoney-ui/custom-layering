@@ -22,7 +22,9 @@ use std::{
         Arc, Mutex, MutexGuard,
     },
 };
-use windows::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_COMMITMENT_LIMIT, ERROR_NO_SYSTEM_RESOURCES, HANDLE, INVALID_HANDLE_VALUE,
+};
 use windows::Win32::System::Memory::{
     CreateFileMappingW, MapViewOfFile3, MemExtendedParameterAddressRequirements, UnmapViewOfFile2,
     VirtualAlloc, VirtualAlloc2, VirtualFree, MEMORY_MAPPED_VIEW_ADDRESS, MEM_ADDRESS_REQUIREMENTS,
@@ -31,6 +33,7 @@ use windows::Win32::System::Memory::{
     PAGE_PROTECTION_FLAGS, PAGE_READONLY, PAGE_READWRITE, SEC_COMMIT, VIRTUAL_ALLOCATION_TYPE,
     VIRTUAL_FREE_TYPE,
 };
+use windows::Win32::System::ProcessStatus::{GetPerformanceInfo, PERFORMANCE_INFORMATION};
 use windows::Win32::System::Threading::GetCurrentProcess;
 
 const LIBRARY: &str = "xmem.dll";
@@ -212,7 +215,11 @@ fn virtual_aligned(size: usize, align: usize) -> *mut u8 {
 // ---- Physical pages -------------------------------------------------------
 
 /// A pagefile-backed section holding one XMemAllocatePhysicalPages batch.
-struct Section(HANDLE);
+struct Section {
+    handle: HANDLE,
+    /// One physical page index for each 64 KiB slot in the section.
+    slots: Mutex<Vec<usize>>,
+}
 
 // SAFETY: A section handle can be used and closed from any thread.
 unsafe impl Send for Section {}
@@ -222,18 +229,20 @@ impl Drop for Section {
     fn drop(&mut self) {
         // SAFETY: The handle came from CreateFileMappingW. Views that still
         // map it keep the section alive until they are unmapped.
-        let _ = unsafe { CloseHandle(self.0) };
+        let _ = unsafe { CloseHandle(self.handle) };
     }
 }
 
 struct Page {
     section: Arc<Section>,
     offset: u64,
+    mapped_once: bool,
 }
 
 struct Reservation {
     size: usize,
     protect: PAGE_PROTECTION_FLAGS,
+    layout: Option<(usize, usize)>,
     /// Unmapped runs, start -> length, each one Windows placeholder. A run
     /// is split only when a page is mapped into it and merged again when the
     /// page is unmapped, so a reservation stays a single placeholder until
@@ -303,6 +312,25 @@ struct Physical {
     reservations: BTreeMap<usize, Reservation>,
     /// Mapped address -> page index.
     views: BTreeMap<usize, usize>,
+    split_layouts: BTreeMap<usize, usize>,
+    shared_allocations: BTreeMap<usize, (usize, Arc<Section>)>,
+}
+
+/// A contiguous range of mapped Xbox pages in a single Windows file mapping.
+/// The handle stays valid even if the game removes its CPU views.
+pub(crate) struct Backing {
+    section: Arc<Section>,
+    pub offset: u64,
+}
+
+impl Backing {
+    pub fn handle(&self) -> HANDLE {
+        self.section.handle
+    }
+}
+
+pub(crate) fn mapped_backing(address: usize, size: usize) -> Option<Backing> {
+    lock(&PHYSICAL).mapped_backing(address, size)
 }
 
 static PHYSICAL: Mutex<Physical> = Mutex::new(Physical {
@@ -310,6 +338,8 @@ static PHYSICAL: Mutex<Physical> = Mutex::new(Physical {
     unused: Vec::new(),
     reservations: BTreeMap::new(),
     views: BTreeMap::new(),
+    split_layouts: BTreeMap::new(),
+    shared_allocations: BTreeMap::new(),
 });
 
 fn page_number(index: usize) -> u64 {
@@ -321,6 +351,84 @@ fn page_index(number: u64) -> Option<usize> {
 }
 
 impl Physical {
+    /// Before either zero-filled page is exposed, choose backing offsets that
+    /// match the original placeholder's virtual order. PFNs and already
+    /// mapped pages retain their identity, including when later aliased.
+    fn order_unmapped_page(&mut self, address: usize, index: usize) {
+        let Some((&base, reservation)) = self.reservations.range(..=address).next_back() else {
+            return;
+        };
+        let Some((layout, size)) = reservation
+            .layout
+            .filter(|_| address - base < reservation.size)
+        else {
+            return;
+        };
+        let Some(page) = self.pages.get(index).and_then(Option::as_ref) else {
+            return;
+        };
+        if page.mapped_once {
+            return;
+        }
+        let section = page.section.clone();
+        let mut slots = lock(&section.slots);
+        if slots.len() != size / PAGE {
+            return;
+        }
+        let desired = (address - layout) / PAGE;
+        let old = page.offset as usize / PAGE;
+        let Some(&other) = slots.get(desired) else {
+            return;
+        };
+        if old == desired
+            || !self
+                .pages
+                .get(other)
+                .and_then(Option::as_ref)
+                .is_some_and(|other| !other.mapped_once && Arc::ptr_eq(&section, &other.section))
+        {
+            return;
+        }
+        self.pages[index].as_mut().unwrap().offset = (desired * PAGE) as u64;
+        self.pages[other].as_mut().unwrap().offset = (old * PAGE) as u64;
+        slots.swap(old, desired);
+    }
+
+    fn mapped_backing(&self, address: usize, size: usize) -> Option<Backing> {
+        if size == 0 || !address.is_multiple_of(PAGE) || !size.is_multiple_of(PAGE) {
+            return None;
+        }
+        let first = address;
+        let end = address.checked_add(size)?;
+        if let Some((&base, (len, section))) = self.shared_allocations.range(..=address).next_back() {
+            if end <= base + len {
+                return Some(Backing { section: section.clone(), offset: (address - base) as u64 });
+            }
+        }
+        let last = (end - 1) & !(PAGE - 1);
+        let mut views = self.views.range(first..=last);
+        let (&start, &index) = views.next()?;
+        if start != first {
+            return None;
+        }
+        let page = self.pages.get(index)?.as_ref()?;
+        let mut next = start;
+        for (&va, &index) in views {
+            next += PAGE;
+            let neighbor = self.pages.get(index)?.as_ref()?;
+            if va != next
+                || !Arc::ptr_eq(&page.section, &neighbor.section)
+                || neighbor.offset != page.offset + (va - first) as u64
+            {
+                return None;
+            }
+        }
+        (next == last).then(|| Backing {
+            section: page.section.clone(),
+            offset: page.offset,
+        })
+    }
+
     fn page(&self, number: u64) -> Option<usize> {
         page_index(number).filter(|&i| self.pages.get(i).is_some_and(Option::is_some))
     }
@@ -333,6 +441,9 @@ impl Physical {
     /// Points the 64 KiB slot at `address` at `page`, or leaves it unmapped
     /// for `None`. The view takes the reservation's CPU protection.
     fn map(&mut self, address: usize, page: Option<usize>) -> bool {
+        if let Some(index) = page {
+            self.order_unmapped_page(address, index);
+        }
         let Physical {
             pages,
             reservations,
@@ -371,7 +482,7 @@ impl Physical {
         // section holds the page at `offset`.
         let view = unsafe {
             MapViewOfFile3(
-                page.section.0,
+                page.section.handle,
                 Some(process),
                 Some(address as *const c_void),
                 page.offset,
@@ -385,6 +496,7 @@ impl Physical {
             reservation.restore(address);
             return false;
         }
+        pages[index].as_mut().unwrap().mapped_once = true;
         views.insert(address, index);
         true
     }
@@ -436,6 +548,14 @@ unsafe extern "system" fn virtual_alloc(
     _attributes: u64,
     protect: u32,
 ) -> *mut c_void {
+    // The title allocates this GPU-visible CPU pool at startup with
+    // 0x2404. Its buffers must share the same bytes with Direct3D.
+    if address.is_null()
+        && allocation_type & !0x2000_0000 == (MEM_RESERVE | MEM_COMMIT).0
+        && protect == 0x2404
+    {
+        return allocate_shared_pool(size);
+    }
     let protect = cpu_protect(protect);
     if allocation_type & MEM_PHYSICAL != 0 && allocation_type & MEM_COMMIT.0 == 0 {
         if allocation_type & REPLACE_PLACEHOLDER != 0 {
@@ -446,7 +566,7 @@ unsafe extern "system" fn virtual_alloc(
     if allocation_type & RESERVE_PLACEHOLDER != 0 {
         let requested = (!address.is_null()).then_some(address.cast_const());
         // SAFETY: Reserving a placeholder has no preconditions.
-        return unsafe {
+        let base = unsafe {
             VirtualAlloc2(
                 None,
                 requested,
@@ -456,10 +576,79 @@ unsafe extern "system" fn virtual_alloc(
                 None,
             )
         };
+        if !base.is_null() {
+            lock(&PHYSICAL).split_layouts.insert(base as usize, size);
+        }
+        return base;
     }
     let passed = VIRTUAL_ALLOCATION_TYPE(allocation_type & PASSED_TYPE_BITS);
     // SAFETY: Same contract as VirtualAlloc.
-    unsafe { VirtualAlloc(Some(address.cast_const()), size, passed, protect) }
+    let result = unsafe { VirtualAlloc(Some(address.cast_const()), size, passed, protect) };
+    if result.is_null() {
+        use windows::Win32::Foundation::{GetLastError, SetLastError};
+        // Capture GetLastError before collecting diagnostic context.
+        let code = unsafe { GetLastError() };
+        let error = std::io::Error::from_raw_os_error(code.0 as i32);
+        eprintln!("xmem: Windows VirtualAlloc failed for {size} bytes: {error}");
+        unsafe { SetLastError(code) };
+    }
+    result
+}
+
+pub(crate) fn allocate_shared_pool(size: usize) -> *mut c_void {
+    let Some(size) = size.checked_next_multiple_of(PAGE).filter(|&size| size != 0) else {
+        return ptr::null_mut();
+    };
+    // SAFETY: An anonymous pagefile-backed section has no preconditions.
+    let Ok(handle) = (unsafe {
+        CreateFileMappingW(
+            INVALID_HANDLE_VALUE, None, PAGE_READWRITE | SEC_COMMIT,
+            (size as u64 >> 32) as u32, size as u32, None,
+        )
+    }) else {
+        return ptr::null_mut();
+    };
+    let section = Arc::new(Section { handle, slots: Mutex::new(Vec::new()) });
+    // SAFETY: The section is live and at least size bytes long.
+    let view = unsafe {
+        MapViewOfFile3(handle, Some(GetCurrentProcess()), None, 0, size, VIRTUAL_ALLOCATION_TYPE(0), PAGE_READWRITE.0, None)
+    };
+    if !view.Value.is_null() {
+        lock(&PHYSICAL).shared_allocations.insert(view.Value as usize, (size, section));
+    }
+    view.Value
+}
+
+fn host_commit_headroom() -> Option<usize> {
+    let mut perf = PERFORMANCE_INFORMATION::default();
+    // SAFETY: The output is writable for the supplied structure size.
+    unsafe { GetPerformanceInfo(&mut perf, size_of::<PERFORMANCE_INFORMATION>() as u32) }.ok()?;
+    Some(perf.CommitLimit.saturating_sub(perf.CommitTotal) * perf.PageSize)
+}
+
+fn create_physical_page_section(bytes: usize) -> windows::core::Result<HANDLE> {
+    let create = || {
+        // SAFETY: An anonymous pagefile-backed section has no preconditions.
+        unsafe {
+            CreateFileMappingW(
+                INVALID_HANDLE_VALUE, None, PAGE_READWRITE | SEC_COMMIT,
+                (bytes as u64 >> 32) as u32, bytes as u32, None,
+            )
+        }
+    };
+    let mut result = create();
+    for delay_ms in [100, 200, 400] {
+        let Err(ref error) = result else { break };
+        if error.code() != ERROR_COMMITMENT_LIMIT.to_hresult()
+            && error.code() != ERROR_NO_SYSTEM_RESOURCES.to_hresult()
+        {
+            break;
+        }
+        // No physical-page or mapping locks are held while waiting.
+        std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+        result = create();
+    }
+    result
 }
 
 /// Turns an existing placeholder the game split off itself into a physical
@@ -490,14 +679,33 @@ fn adopt_placeholder(
     if !exact {
         return ptr::null_mut();
     }
+    let mut physical = lock(&PHYSICAL);
+    let base = address as usize;
+    let layout = physical
+        .split_layouts
+        .range(..=base)
+        .next_back()
+        .filter(|&(&start, &total)| base - start <= total && size <= total - (base - start))
+        .map(|(&start, &total)| (start, total));
     let reservation = Reservation {
         size,
         protect,
+        layout,
         placeholders: BTreeMap::from([(address as usize, size)]),
     };
-    lock(&PHYSICAL)
-        .reservations
-        .insert(address as usize, reservation);
+    physical.reservations.insert(base, reservation);
+    if let Some((start, total)) = layout {
+        if physical
+            .reservations
+            .range(start..start + total)
+            .filter(|(_, reservation)| reservation.layout == layout)
+            .map(|(_, reservation)| reservation.size)
+            .sum::<usize>()
+            == total
+        {
+            physical.split_layouts.remove(&start);
+        }
+    }
     address
 }
 
@@ -530,6 +738,7 @@ fn reserve_physical(
         let reservation = Reservation {
             size,
             protect,
+            layout: None,
             placeholders: BTreeMap::from([(base as usize, size)]),
         };
         lock(&PHYSICAL)
@@ -542,13 +751,33 @@ fn reserve_physical(
 /// `BOOL VirtualFree(PVOID, SIZE_T, DWORD)` from api-ms-win-core-memory.
 /// Releasing a physical reservation unmaps its pages and frees its
 /// placeholders. Everything else goes to Windows.
-unsafe extern "system" fn virtual_free(address: *mut c_void, size: usize, free_type: u32) -> i32 {
-    if free_type == MEM_RELEASE.0 && size == 0 && lock(&PHYSICAL).release(address as usize) {
-        return 1;
+pub(crate) unsafe extern "system" fn virtual_free(address: *mut c_void, size: usize, free_type: u32) -> i32 {
+    if free_type == MEM_RELEASE.0 && size == 0 {
+        let mut physical = lock(&PHYSICAL);
+        let base = address as usize;
+        if physical.shared_allocations.contains_key(&base) {
+            // SAFETY: This address is the base of a view owned by the map.
+            if unsafe { UnmapViewOfFile2(GetCurrentProcess(), MEMORY_MAPPED_VIEW_ADDRESS { Value: address }, Default::default()) }.is_err() {
+                return 0;
+            }
+            physical.shared_allocations.remove(&base);
+            return 1;
+        }
+        if physical.release(base) {
+            return 1;
+        }
+        // Keep the lock across release and bookkeeping. Windows can reuse
+        // this address immediately, and a new reservation may record a layout.
+        // SAFETY: Same contract as VirtualFree.
+        let result = unsafe { VirtualFree(address, 0, MEM_RELEASE) };
+        if result.is_ok() {
+            physical.split_layouts.remove(&base);
+        }
+        return i32::from(result.is_ok());
     }
     // SAFETY: Same contract as VirtualFree. On failure Windows has set the
     // thread's last error for the caller.
-    unsafe { VirtualFree(address, size, VIRTUAL_FREE_TYPE(free_type)) }.is_ok() as i32
+    i32::from(unsafe { VirtualFree(address, size, VIRTUAL_FREE_TYPE(free_type)) }.is_ok())
 }
 
 /// `BOOL XMemAllocatePhysicalPages(ULONGLONG attributes, PULONG_PTR count,
@@ -577,29 +806,33 @@ unsafe extern "system" fn allocate_physical_pages(
         unsafe { *count = 0 };
         0
     };
-    // SAFETY: An anonymous pagefile-backed section has no preconditions.
-    let Ok(handle) = (unsafe {
-        CreateFileMappingW(
-            INVALID_HANDLE_VALUE,
-            None,
-            PAGE_READWRITE | SEC_COMMIT,
-            (bytes as u64 >> 32) as u32,
-            bytes as u32,
-            None,
-        )
-    }) else {
-        return fail();
+    let handle = match create_physical_page_section(bytes) {
+        Ok(handle) => handle,
+        Err(error) => {
+            if let Some(available) = host_commit_headroom() {
+                eprintln!("xmem: CreateFileMappingW failed for {bytes} bytes (commit headroom {available} bytes): {error}");
+            } else {
+                eprintln!("xmem: CreateFileMappingW failed for {bytes} bytes: {error}");
+            }
+            return fail();
+        }
     };
-    let section = Arc::new(Section(handle));
-
+    let section = Arc::new(Section {
+        handle,
+        slots: Mutex::new(Vec::new()),
+    });
     let mut physical = lock(&PHYSICAL);
+    let mut slots = lock(&section.slots);
     if physical.pages.len() - physical.unused.len() + wanted > MAX_PAGES {
+        eprintln!("xmem: physical page table cannot allocate {wanted} pages");
         return fail();
     }
+    slots.reserve_exact(wanted);
     for i in 0..wanted {
         let page = Page {
             section: section.clone(),
             offset: (i * PAGE) as u64,
+            mapped_once: false,
         };
         let index = match physical.unused.pop() {
             Some(index) => {
@@ -611,6 +844,7 @@ unsafe extern "system" fn allocate_physical_pages(
                 physical.pages.len() - 1
             }
         };
+        slots.push(index);
         // SAFETY: The caller's array holds `wanted` entries.
         unsafe { *pages.add(i) = page_number(index) };
     }
@@ -877,6 +1111,10 @@ mod tests {
             assert_eq!(map_physical_pages(region, 2, pages.as_ptr()), region);
             let slot = |i: usize| region.byte_add(i * PAGE);
             assert_eq!(map_physical_pages(slot(3), 1, pages.as_ptr()), slot(3));
+            let backing = mapped_backing(region as usize, 2 * PAGE)
+                .expect("consecutive pages share a backing section");
+            assert_eq!(backing.offset, 0);
+            assert!(mapped_backing(slot(1) as usize, 2 * PAGE).is_none());
             slot(0).cast::<u32>().write(0xfeed);
             slot(1).cast::<u32>().write(0xbeef);
             assert_eq!(slot(3).cast::<u32>().read(), 0xfeed, "alias sees the page");
@@ -889,6 +1127,7 @@ mod tests {
                 1
             );
             assert_eq!(slot(2).cast::<u32>().read(), 0xbeef);
+            assert!(mapped_backing(slot(1) as usize, 2 * PAGE).is_none());
             assert!(!lock(&PHYSICAL).views.contains_key(&(slot(3) as usize)));
 
             // A range running past the reservation and unknown pages are
@@ -955,6 +1194,45 @@ mod tests {
 
             assert_eq!(free_physical_pages(1, page.as_ptr()), 1);
             assert_eq!(virtual_free(region, 0, MEM_RELEASE.0), 1);
+        }
+    }
+
+    #[test]
+    fn split_reservation_keeps_first_mapped_pages_in_virtual_order() {
+        // SAFETY: The addresses and PFNs used below are returned by these calls.
+        unsafe {
+            let base = virtual_alloc(ptr::null_mut(), 2 * PAGE, RESERVE_PLACEHOLDER, 7, 1);
+            assert!(!base.is_null());
+            let high = base.byte_add(PAGE);
+            assert_eq!(
+                virtual_free(base, PAGE, MEM_RELEASE.0 | FREE_PRESERVE_PLACEHOLDER),
+                1
+            );
+            let replace = RESERVE_PHYSICAL | REPLACE_PLACEHOLDER;
+            assert_eq!(virtual_alloc(base, PAGE, replace, 7, 4), base);
+            assert_eq!(virtual_alloc(high, PAGE, replace, 7, 4), high);
+
+            let mut count = 2;
+            let mut pages = [0; 2];
+            assert_eq!(
+                allocate_physical_pages(0, &mut count, pages.as_mut_ptr()),
+                1
+            );
+            assert_eq!(map_physical_pages(high, 1, &pages[0]), high);
+            high.cast::<u32>().write(0xfedc);
+            assert_eq!(map_physical_pages(base, 1, &pages[1]), base);
+            let backing = mapped_backing(base as usize, 2 * PAGE).unwrap();
+            assert_eq!(backing.offset, 0);
+            assert_eq!(high.cast::<u32>().read(), 0xfedc);
+            assert_eq!(base.cast::<u32>().read(), 0);
+
+            // The first page keeps its bytes even if a later alias changes VA.
+            assert_eq!(map_physical_pages(base, 1, &pages[0]), base);
+            assert_eq!(base.cast::<u32>().read(), 0xfedc);
+            assert!(mapped_backing(base as usize, 2 * PAGE).is_none());
+            assert_eq!(free_physical_pages(count, pages.as_ptr()), 1);
+            assert_eq!(virtual_free(base, 0, MEM_RELEASE.0), 1);
+            assert_eq!(virtual_free(high, 0, MEM_RELEASE.0), 1);
         }
     }
 
